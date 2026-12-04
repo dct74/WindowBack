@@ -10,6 +10,8 @@ struct DisplayEvent {
     var current: [ScreenArea]
     var topologyChanged: Bool
     var nowBuiltinOnly: Bool
+    /// 所有屏都不可用的过渡态撑到了重试上限：这一轮放弃，`current` 为空，只为留痕。
+    var timedOut: Bool = false
 }
 
 final class DisplayWatcher {
@@ -20,6 +22,10 @@ final class DisplayWatcher {
     private var pendingSources: Set<String> = []
     private var debounce: DispatchWorkItem?
     private let debounceInterval: TimeInterval = 0.25
+    /// 拿不到任何屏时 0.4s 一轮，最多重试 10 次（≈4s）后放弃：显示器真的全拔了，不该无限自循环。
+    private let emptySettleInterval: TimeInterval = 0.4
+    private let maxEmptySettleAttempts = 10
+    private var emptySettleAttempts = 0
     private var registered = false
 
     init() {
@@ -50,6 +56,8 @@ final class DisplayWatcher {
             guard let self else { return }
             self.pendingFlags.formUnion(flags)
             self.pendingSources.insert(source)
+            // 新的一轮事件，重试计数从头算。
+            self.emptySettleAttempts = 0
             self.debounce?.cancel()
             let work = DispatchWorkItem { [weak self] in self?.settle() }
             self.debounce = work
@@ -62,12 +70,31 @@ final class DisplayWatcher {
     private func settle() {
         let current = DisplayQuery.screens()
         guard !current.isEmpty else {
+            emptySettleAttempts += 1
+            guard emptySettleAttempts <= maxEmptySettleAttempts else {
+                // 4s 都拿不到屏幕：放弃这一轮，抛一条 timedOut 事件让调用方记日志。
+                let event = DisplayEvent(
+                    source: pendingSources.sorted().joined(separator: "+"),
+                    flags: pendingFlags.sorted(),
+                    previous: previous,
+                    current: [],
+                    topologyChanged: false,
+                    nowBuiltinOnly: false,
+                    timedOut: true
+                )
+                emptySettleAttempts = 0
+                pendingFlags.removeAll()
+                pendingSources.removeAll()
+                onEvent?(event)
+                return
+            }
             // 过渡态，再等一轮
             let work = DispatchWorkItem { [weak self] in self?.settle() }
             debounce = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + emptySettleInterval, execute: work)
             return
         }
+        emptySettleAttempts = 0
         let previousSignature = DisplayQuery.signature(previous)
         let currentSignature = DisplayQuery.signature(current)
         let topologyChanged = previousSignature != currentSignature

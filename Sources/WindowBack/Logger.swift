@@ -6,27 +6,36 @@ import WindowBackCore
 final class Logger {
     static let shared = Logger()
 
+    /// 默认日志目录；`--selftest` 用临时目录 + 小阈值跑轮转，不碰真实日志。
+    static let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/WindowBack", isDirectory: true)
+
     private let directory: URL
     private let fileURL: URL
     private let queue = DispatchQueue(label: "dev.dct74.windowback.log")
     private var handle: FileHandle?
-    private let rotateAt: UInt64 = 8 * 1024 * 1024
+    private let rotateAt: UInt64
 
-    private init() {
-        let logs = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/WindowBack", isDirectory: true)
+    private convenience init() {
+        self.init(directory: Logger.defaultDirectory)
+    }
+
+    init(directory logs: URL, rotateAt: UInt64 = 8 * 1024 * 1024) {
         directory = logs
         fileURL = logs.appendingPathComponent("monitor.log")
+        self.rotateAt = rotateAt
         try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         }
         rotateIfNeeded()
-        handle = try? FileHandle(forWritingTo: fileURL)
-        handle?.seekToEndOfFile()
+        handle = openHandle()
     }
 
     var path: String { fileURL.path }
+
+    /// 等队列里已排的写盘落地（自检用：写完要读文件才能断言轮转）。
+    func flush() { queue.sync {} }
 
     func displayEvent(_ event: DisplayEvent, extra: [String: Any] = [:]) {
         var payload: [String: Any] = [
@@ -42,7 +51,8 @@ final class Logger {
         write(payload)
     }
 
-    func snapshot(_ windows: [WindowSample], trigger: String, seq: Int, note: String = "") {
+    func snapshot(_ windows: [WindowSample], trigger: String, seq: Int, note: String = "",
+                  droppedOffscreen: [String] = [], placeholderCount: Int = 0) {
         let entries: [[String: Any]] = windows.map { w in
             [
                 "pid": Int(w.pid), "app": w.app, "title": w.title, "subrole": w.subrole,
@@ -60,6 +70,12 @@ final class Logger {
             "windows": entries
         ]
         if !note.isEmpty { payload["note"] = note }
+        // 完全屏外、App 又没有 AX 元素的窗口不会进 windows，至少把数量与摘要留下。
+        if placeholderCount > 0 { payload["placeholderDropped"] = placeholderCount }
+        if !droppedOffscreen.isEmpty {
+            payload["cgOnlyOffscreenDropped"] = droppedOffscreen.count
+            payload["cgOnlyOffscreen"] = Array(droppedOffscreen.prefix(10))
+        }
         write(payload)
     }
 
@@ -88,15 +104,35 @@ final class Logger {
               var line = String(data: data, encoding: .utf8) else { return }
         line += "\n"
         queue.async { [weak self] in
-            guard let self, let handle = self.handle, let data = line.data(using: .utf8) else { return }
+            guard let self, let data = line.data(using: .utf8) else { return }
+            // 上一次打开失败过就在下一行补开，不然 handle 一直是 nil，日志永久静默。
+            if self.handle == nil { self.handle = self.openHandle() }
+            guard let handle = self.handle else { return }
             handle.write(data)
             if handle.offsetInFile > self.rotateAt {
                 handle.closeFile()
                 self.handle = nil
                 self.rotateIfNeeded()
-                self.handle = try? FileHandle(forWritingTo: self.fileURL)
+                self.handle = self.openHandle()
             }
         }
+    }
+
+    /// 轮转会把 monitor.log 移成 monitor.1.log，紧接着 `FileHandle(forWritingTo:)`
+    /// 会因文件不存在返回 nil（以前被 `try?` 吞掉，handle 就此永久为 nil）。
+    /// 所以先确保文件存在再打开；失败重试一次，仍失败写 stderr 留痕。
+    private func openHandle() -> FileHandle? {
+        for _ in 0..<2 {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            }
+            if let opened = try? FileHandle(forWritingTo: fileURL) {
+                opened.seekToEndOfFile()
+                return opened
+            }
+        }
+        FileHandle.standardError.write(Data("WindowBack: cannot open log \(fileURL.path)\n".utf8))
+        return nil
     }
 
     private func rotateIfNeeded() {

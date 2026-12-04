@@ -54,7 +54,7 @@ brew uninstall --cask windowback   # 卸载（加 --zap 连日志和偏好一起
 菜单：
 
 - **立即采样并写日志**
-- **把屏外窗口收回内屏** —— 手动一键（含软伤）
+- **收回所有出界窗口** —— 手动一键（含软伤；菜单顶部同时显示「硬伤 N · 出界 N」两个计数）
 - **隐藏菜单栏图标** —— 快捷键 **⌃⌥⌘W** 全局切换（图标藏起来后只能靠这个快捷键叫回来）
 - **自动归位（外屏→内屏时）** —— 默认开启
 - **授权辅助功能…**
@@ -89,6 +89,7 @@ python3 scripts/analyze.py --all
 ```bash
 ./make_app.sh          # swift build + 手打 .app + ad-hoc 签名，产物在 dist/
 swift run WindowBackSelfCheck   # 43 条自检：可见比例、屏幕归属、归位算法、硬伤/软伤判据、快照 diff
+.build/release/WindowBack --selftest   # 14 条进程内断言：AX/CG 合并、占位窗口过滤、去重、日志轮转（`make_app.sh` 会自动跑）
 ```
 
 图标由 `scripts/make_icon.py` 从字形 PNG 生成：
@@ -101,7 +102,8 @@ python3 scripts/make_icon.py <字形.png> --stroke-scale 0.6667
 
 - ad-hoc 签名，**重新编译会改变 cdhash，辅助功能授权和开机启动都会失效**，需要在系统设置里重新添加
 - 依赖辅助功能 API，不能上架 App Store
-- 锁屏期间不做归位（那时窗口坐标不可信），解锁后立即补一次
+- 锁屏期间归位照常执行：合盖再开盖那一刻屏幕正是锁着的，加锁屏闸门会让核心场景失效；
+  只有 60 秒周期采样在锁屏时跳过，解锁瞬间会补跑一轮（`unlock` 触发 0.1 / 0.4 / 1.2 / 3.5s 四趟）
 
 ## License
 

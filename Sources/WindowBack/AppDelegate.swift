@@ -13,12 +13,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastEvent: DisplayEvent?
     private var burstSeq = 0
     private var burstWork: [DispatchWorkItem] = []
-    private var autoFix = UserDefaults.standard.bool(forKey: "autoFix")
+    /// 全新安装时 UserDefaults 里没有这个键，`bool(forKey:)` 会返回 false，和 README 的"默认开启"相反。
+    /// 只有用户显式关过（键存在且为 false）才关。
+    private var autoFix = UserDefaults.standard.object(forKey: "autoFix") as? Bool ?? true
+    /// 采样专用串行队列：某个 App 的 AX 卡住时单次调用要数秒，放主队列会把菜单栏冻住。
+    private let samplingQueue = DispatchQueue(label: "dev.dct74.windowback.sampling")
+    private var samplingInFlight = false
+    private var samplingStartedAt = Date.distantPast
+    private var stallReported = false
+    private var skippedSampling = 0
+    /// 已排但还没跑的 rescue 趟次（时间戳用于清理），`applicationWillTerminate` 里统一取消。
+    private var rescueWork: [(Date, DispatchWorkItem)] = []
+    /// 每个 reason 上次排程的时间：显示模式抖动时同一来源会连着排好几趟，1 秒内只放第一趟过。
+    private var lastRescueSchedule: [String: Date] = [:]
+    private var suppressedRescues = 0
     private let burstDelays: [TimeInterval] = [0.05, 0.35, 0.8, 1.5, 2.5, 4.0, 7.0, 12.0]
     private let globalHotkey = GlobalHotkey()
     private var hotkeyAvailable = false
     private var wasLocked = false
-    private var lastRescueNote = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -38,8 +50,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "autoFix": autoFix,
             "log": Logger.shared.path
         ])
-        lastSnapshot = WindowSampler.sample(screens: DisplayQuery.screens())
-        Logger.shared.snapshot(lastSnapshot, trigger: "launch", seq: 0)
+        sampleOffMain(screens: DisplayQuery.screens(), reason: "launch") { [weak self] output in
+            guard let self else { return }
+            self.lastSnapshot = output.samples
+            self.lastSnapshotAt = Date()
+            Logger.shared.snapshot(output.samples, trigger: "launch", seq: 0,
+                                   droppedOffscreen: output.droppedOffscreen)
+            self.refreshMenuTitle()
+        }
 
         watcher.onEvent = { [weak self] event in self?.handle(event) }
         watcher.start()
@@ -84,6 +102,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         watcher.stop()
         axEventWatcher.stop()
+        burstWork.forEach { $0.cancel() }
+        rescueWork.forEach { $0.1.cancel() }
+        rescueWork.removeAll()
         Logger.shared.note("terminate")
     }
 
@@ -92,6 +113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handle(_ event: DisplayEvent) {
         lastEvent = event
         let ghosts = lastSnapshot.filter { $0.offscreen }
+
+        if event.timedOut {
+            // 所有屏都不可用的过渡态持续到上限，DisplayWatcher 放弃了这一轮：留痕，别让事件无声消失。
+            Logger.shared.note("display settle timed out: no screen after retries", ["source": event.source])
+        }
 
         // 睡眠/唤醒也会触发回调，这里只记录、不跑 burst，避免日志噪音。
         Logger.shared.displayEvent(event, extra: [
@@ -130,27 +156,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleRescue(reason: String, delays: [TimeInterval]) {
+        // DistributedNotificationCenter 的投递线程没有明确承诺，这里强制回主队列。
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.scheduleRescue(reason: reason, delays: delays) }
+            return
+        }
         guard autoFix else { return }
+        let now = Date()
+        // 显示模式抖动时（日志里见过 4 分钟切 18 次）同一来源会反复排程，多趟叠着跑。
+        // 同一 reason 1 秒内只排第一趟，其余丢弃并计数；跳过的趟次合并成一条日志。
+        if let last = lastRescueSchedule[reason], now.timeIntervalSince(last) < 1.0 {
+            suppressedRescues += 1
+            return
+        }
+        lastRescueSchedule[reason] = now
+        if suppressedRescues > 0 {
+            Logger.shared.note("rescue schedule suppressed", ["count": suppressedRescues, "reason": reason])
+            suppressedRescues = 0
+        }
+        // 清理已跑完的趟次：不能靠 work.notify 自持有（闭包强引用 work 会成环）。
+        rescueWork.removeAll { now.timeIntervalSince($0.0) > 30 }
         for delay in delays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.rescuePass(reason: reason)
-            }
+            let work = DispatchWorkItem { [weak self] in self?.rescuePass(reason: reason) }
+            rescueWork.append((now, work))
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
     /// 幂等：只处理当时确实出界的窗口，没有就什么都不做。
+    /// 故意不查 `ScreenState.isLocked`：合盖再开盖那一刻屏幕正是锁着的，
+    /// 加了锁屏闸门，拔外屏后归位这个核心场景就永远轮不到。只有 60s 周期采样在锁屏时跳过。
     private func rescuePass(reason: String) {
         guard autoFix, WindowSampler.axTrusted else { return }
         let screens = DisplayQuery.screens()
         guard screens.contains(where: { !$0.isAsleep }) else { return }
-        let samples = WindowSampler.sample(screens: screens)
-        let fixed = Rescue.run(samples: samples, screens: screens, reason: reason, aggressive: true)
-        guard !fixed.isEmpty else { return }
-        Logger.shared.note("rescue pass", ["reason": reason, "fixed": fixed])
-        lastRescueNote = Date()
-        lastSnapshot = samples
-        lastSnapshotAt = Date()
-        refreshMenuTitle()
+        sampleOffMain(screens: screens, reason: "rescuePass(\(reason))",
+                      rescue: RescueParams(reason: reason, aggressive: true)) { [weak self] output in
+            guard let self else { return }
+            guard !output.fixed.isEmpty else { return }
+            Logger.shared.note("rescue pass", ["reason": reason, "fixed": output.fixed])
+            self.lastSnapshot = output.samples
+            self.lastSnapshotAt = Date()
+            self.refreshMenuTitle()
+        }
     }
 
     private var lastOffscreenSignature = ""
@@ -159,23 +207,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func periodicSample() {
         guard !ScreenState.isLocked else { return }
         let screens = DisplayQuery.screens()
-        let samples = WindowSampler.sample(screens: screens)
-        let offscreen = samples.filter { $0.visibleRatio < 0.999 && !$0.minimized }
-        let signature = offscreen.map { "\($0.pid)/\($0.title)/\(Int($0.frame.minX)),\(Int($0.frame.minY))" }
-            .sorted().joined(separator: ",")
-        lastSnapshot = samples
-        lastSnapshotAt = Date()
-        if signature != lastOffscreenSignature {
-            lastOffscreenSignature = signature
-            Logger.shared.snapshot(samples, trigger: "periodic", seq: 0,
-                                   note: "partially-off set changed: \(offscreen.count) window(s)")
+        let rescue = autoFix && WindowSampler.axTrusted
+        sampleOffMain(screens: screens, reason: "periodic",
+                      rescue: rescue ? RescueParams(reason: "periodic", aggressive: false) : nil) { [weak self] output in
+            guard let self else { return }
+            let offscreen = output.samples.filter { $0.visibleRatio < 0.999 && !$0.minimized }
+            let signature = offscreen.map { "\($0.pid)/\($0.title)/\(Int($0.frame.minX)),\(Int($0.frame.minY))" }
+                .sorted().joined(separator: ",")
+            self.lastSnapshot = output.samples
+            self.lastSnapshotAt = Date()
+            if signature != self.lastOffscreenSignature {
+                self.lastOffscreenSignature = signature
+                Logger.shared.snapshot(output.samples, trigger: "periodic", seq: 0,
+                                       note: "partially-off set changed: \(offscreen.count) window(s)",
+                                       droppedOffscreen: output.droppedOffscreen)
+            }
+            let broken = output.samples.filter { Geometry.isHardBroken($0.frame, in: screens) }
+            if rescue, !broken.isEmpty {
+                Logger.shared.note("periodic rescue", ["broken": broken.count, "fixed": output.fixed])
+            }
+            self.refreshMenuTitle()
         }
-        let broken = samples.filter { Geometry.isHardBroken($0.frame, in: screens) }
-        if autoFix, !broken.isEmpty, WindowSampler.axTrusted {
-            let fixed = Rescue.run(samples: broken, screens: screens, reason: "periodic")
-            Logger.shared.note("periodic rescue", ["broken": broken.count, "fixed": fixed])
-        }
-        refreshMenuTitle()
     }
 
     private func burst(reason: String) {
@@ -186,43 +238,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (index, delay) in burstDelays.enumerated() {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                let screens = DisplayQuery.screens()
-                let samples = WindowSampler.sample(screens: screens)
-                Logger.shared.snapshot(samples, trigger: "burst", seq: seq,
-                                       note: "step \(index + 1)/\(self.burstDelays.count) after \(reason)")
-                self.lastSnapshot = samples
-                self.lastSnapshotAt = Date()
-                self.refreshMenuTitle()
+                self.sampleOffMain(screens: DisplayQuery.screens(), reason: "burst") { output in
+                    Logger.shared.snapshot(output.samples, trigger: "burst", seq: seq,
+                                           note: "step \(index + 1)/\(self.burstDelays.count) after \(reason)",
+                                           droppedOffscreen: output.droppedOffscreen)
+                    self.lastSnapshot = output.samples
+                    self.lastSnapshotAt = Date()
+                    self.refreshMenuTitle()
+                }
             }
             burstWork.append(work)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
+    // MARK: - 采样
+
+    /// 一次后台采样 + 可选归位的产出。`screens` 在主队列算好后作为参数传进后台（NSScreen 主线程限定）。
+    private struct SamplingOutput {
+        let samples: [WindowSample]
+        let fixed: [[String: Any]]
+        /// 采不到 AX 元素、且完全屏外的 CG 窗口摘要：只落盘用，不进 `lastSnapshot`。
+        let droppedOffscreen: [String]
+        /// 500×500 系统占位窗口数量，只落盘用。
+        let placeholderCount: Int
+    }
+
+    /// 归位参数。挑哪些窗口由 `Rescue.run` 自己按 aggressive 决定，不需要调用方再传 select。
+    private struct RescueParams {
+        let reason: String
+        let aggressive: Bool
+    }
+
+    /// 采样统一入口。主队列只碰 AppKit（`screens`、菜单、Logger），
+    /// CG/AX 读写与 `setFrame` 全在 `samplingQueue`。
+    /// 同一时刻只允许一趟在飞，后来的请求直接跳过——否则异步化之后多趟 rescue 会叠着堵队列。
+    private func sampleOffMain(screens: [ScreenArea], reason: String, only pid: Int32? = nil,
+                              rescue params: RescueParams? = nil,
+                              then apply: @escaping (SamplingOutput) -> Void) {
+        guard !samplingInFlight else {
+            skippedSampling += 1
+            // 采样卡在无响应 App 上时（最坏几十秒），队列里的请求全被跳过，
+            // 而"跳过"的日志写在完成回调里——不塌出来就永远等不到。这里按超时主动留痕。
+            let stalled = Date().timeIntervalSince(samplingStartedAt)
+            if stalled > 20, !stallReported {
+                stallReported = true
+                Logger.shared.note("sampling stalled: one sample still running",
+                                   ["seconds": Int(stalled), "reason": reason])
+            }
+            // 手动动作撞上在飞的采样时，必须给用户一个反馈，不能"点了没反应"。
+            if reason == "manual" || reason == "rescueAll(manual)" {
+                statusItem?.button?.toolTip = "正在采样，稍后重试"
+            }
+            return
+        }
+        samplingInFlight = true
+        samplingStartedAt = Date()
+        stallReported = false
+        samplingQueue.async { [weak self] in
+            let output = pid.map { WindowSampler.sample(pid: $0, screens: screens) }
+                ?? WindowSampler.sample(screens: screens)
+            let samples = output.windows
+            var fixed: [[String: Any]] = []
+            if let params {
+                fixed = Rescue.run(samples: samples, screens: screens,
+                                   reason: params.reason, aggressive: params.aggressive)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.samplingInFlight = false
+                // 跳过的请求合并成一条，不刷屏。
+                if self.skippedSampling > 0 {
+                    Logger.shared.note("sampling skipped: one already in flight",
+                                       ["skippedCount": self.skippedSampling, "runningReason": reason])
+                    self.skippedSampling = 0
+                }
+                apply(SamplingOutput(samples: samples, fixed: fixed,
+                                     droppedOffscreen: output.droppedOffscreen,
+                                     placeholderCount: output.placeholderCount))
+            }
+        }
+    }
+
     // MARK: - 归位
 
-    @discardableResult
-    private func rescueAll(automatic: Bool) -> Int {
+    private func rescueAll(automatic: Bool, then apply: @escaping (Int) -> Void) {
         guard WindowSampler.axTrusted else {
             Logger.shared.note("rescue skipped: no accessibility permission", ["automatic": automatic])
-            return 0
+            apply(0)
+            return
         }
         let screens = DisplayQuery.screens()
-        guard !screens.isEmpty else { return 0 }
-        let samples = WindowSampler.sample(screens: screens)
-        let fixed = Rescue.run(samples: samples, screens: screens,
-                               reason: automatic ? "display" : "manual", aggressive: true)
-        let broken = samples.filter { Geometry.isHardBroken($0.frame, in: screens) }.count
-        Logger.shared.note("rescue", [
-            "automatic": automatic,
-            "examined": samples.count,
-            "broken": broken,
-            "fixed": fixed
-        ])
-        lastSnapshot = samples
-        lastSnapshotAt = Date()
-        refreshMenuTitle()
-        return fixed.count
+        guard !screens.isEmpty else { apply(0); return }
+        sampleOffMain(screens: screens, reason: automatic ? "rescueAll" : "rescueAll(manual)",
+                      rescue: RescueParams(reason: automatic ? "display" : "manual", aggressive: true)) { [weak self] output in
+            guard let self else { return }
+            let broken = output.samples.filter { Geometry.isHardBroken($0.frame, in: screens) }.count
+            Logger.shared.note("rescue", [
+                "automatic": automatic,
+                "examined": output.samples.count,
+                "broken": broken,
+                "fixed": output.fixed
+            ])
+            self.lastSnapshot = output.samples
+            self.lastSnapshotAt = Date()
+            self.refreshMenuTitle()
+            apply(output.fixed.count)
+        }
     }
 
     /// 窗口事件（取消最小化 / 新窗口）：等窗口落定再检查，硬伤就拉回来。
@@ -243,18 +365,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func fixWindows(of pid: Int32, reason: String) {
         let screens = DisplayQuery.screens()
         guard !screens.isEmpty else { return }
-        let samples = WindowSampler.sample(pid: pid, screens: screens)
-        let broken = samples.filter { Geometry.isPartiallyOff($0.frame, in: screens) }
-        guard !broken.isEmpty else { return }
-        let fixed = Rescue.run(samples: samples, screens: screens,
-                               reason: "windowEvent(\(reason))", aggressive: true)
-        Logger.shared.note("window event", [
-            "pid": Int(pid), "notification": reason,
-            "broken": broken.count, "fixed": fixed
-        ])
-        lastSnapshot = WindowSampler.sample(screens: screens)
-        lastSnapshotAt = Date()
-        refreshMenuTitle()
+        sampleOffMain(screens: screens, reason: "windowEvent(\(reason))", only: pid,
+                      rescue: RescueParams(reason: "windowEvent(\(reason))", aggressive: true)) { [weak self] output in
+            guard let self else { return }
+            let broken = output.samples.filter { Geometry.isPartiallyOff($0.frame, in: screens) }
+            guard !broken.isEmpty else { return }
+            Logger.shared.note("window event", [
+                "pid": Int(pid), "notification": reason,
+                "broken": broken.count, "fixed": output.fixed
+            ])
+            // 窗口刚被挪过，重采一张全量表，菜单上的"屏外 N"才是新的。
+            self.sampleOffMain(screens: DisplayQuery.screens(), reason: "windowEvent-refresh") { refreshed in
+                self.lastSnapshot = refreshed.samples
+                self.lastSnapshotAt = Date()
+                self.refreshMenuTitle()
+            }
+        }
     }
 
     // MARK: - 菜单
@@ -282,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         menu.addItem(item("立即采样", #selector(sampleNow)))
-        let rescueItem = item("收回屏外窗口", #selector(rescueNow))
+        let rescueItem = item("收回所有出界窗口", #selector(rescueNow))
         rescueItem.isEnabled = WindowSampler.axTrusted
         menu.addItem(rescueItem)
 
@@ -313,14 +439,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func statusText() -> String {
-        let ghosts = lastSnapshot.filter { $0.offscreen && !$0.minimized }
         let screens = DisplayQuery.screens()
+        guard !screens.isEmpty else { return "无屏幕" }
+        // 计数必须和 rescue 用同一个判据（硬伤 = 几乎看不见或标题栏够不着），
+        // 否则会出现"待收 0 但点一下却动了窗口"。重启后 lastSnapshot 为空时自然是 0；
+        // 拿不到屏（过渡态）时也报 0：那时所有窗口都会被算成硬伤，但 rescue 根本不会动。
+        // 两个数对应两种动作：硬伤是自动归位会处理的，出界是手动"收回所有出界窗口"会处理的。
+        let pending = lastSnapshot.filter { Geometry.isHardBroken($0.frame, in: screens) }
+        let outside = lastSnapshot.filter { Geometry.isPartiallyOff($0.frame, in: screens) }
         let builtin = screens.first { $0.isBuiltin }
         let shown = screens.map { "外\(Int($0.frame.width))×\(Int($0.frame.height))" }
         let display = builtin.map { "内\(Int($0.frame.width))×\(Int($0.frame.height))" } ?? shown.joined(separator: "+")
         let extra = builtin == nil ? screens.count : max(0, screens.count - 1)
         let suffix = extra > 0 ? " +外\(extra)" : ""
-        return "\(display)\(suffix) · 屏外 \(ghosts.count)"
+        return "\(display)\(suffix) · 硬伤 \(pending.count) · 出界 \(outside.count)"
     }
 
     private func refreshMenuTitle() {
@@ -329,15 +461,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func sampleNow() {
-        lastSnapshot = WindowSampler.sample(screens: DisplayQuery.screens())
-        lastSnapshotAt = Date()
-        Logger.shared.snapshot(lastSnapshot, trigger: "manual", seq: 0)
-        refreshMenuTitle()
+        sampleOffMain(screens: DisplayQuery.screens(), reason: "manual") { [weak self] output in
+            guard let self else { return }
+            self.lastSnapshot = output.samples
+            self.lastSnapshotAt = Date()
+            Logger.shared.snapshot(output.samples, trigger: "manual", seq: 0,
+                                   droppedOffscreen: output.droppedOffscreen)
+            self.refreshMenuTitle()
+        }
     }
 
     @objc private func rescueNow() {
-        let count = rescueAll(automatic: false)
-        statusItem.button?.toolTip = "已收回 \(count) 个窗口"
+        rescueAll(automatic: false) { [weak self] count in
+            self?.statusItem.button?.toolTip = "已收回 \(count) 个窗口"
+        }
     }
 
     @objc private func toggleAutoFix() {

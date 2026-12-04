@@ -4,6 +4,14 @@ import CoreGraphics
 import WindowBackCore
 
 enum WindowSampler {
+    /// AX messaging timeout 是按元素生效的：设在 application 元素上，子窗口元素不会继承，
+    /// 会退回系统默认（约 6s）。每个要读写的元素都单独设一次。
+    private static let messagingTimeout: Float = 0.25
+
+    private static func limitAXTimeout(_ element: AXUIElement) {
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+    }
+
     static var axTrusted: Bool { AXIsProcessTrusted() }
 
     static func requestAXTrust() {
@@ -12,16 +20,28 @@ enum WindowSampler {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    /// 一次采样的产出：窗口列表 + 被过滤掉的窗口摘要。
+    struct SampleOutput {
+        let windows: [WindowSample]
+        /// 完全屏外、且 App 的 AX 树里没有对应元素的 CG 窗口（`app/title WxH@x,y`）。
+        /// 这类窗口没 AX 元素、`setFrame` 也搬不动，但不能让它从快照里无声消失。
+        let droppedOffscreen: [String]
+        /// 500×500 的系统占位窗口数量（Siri/loginwindow 那类），单独计数，别污染上面的漏报数。
+        let placeholderCount: Int
+    }
+
     /// 采样所有 App 的窗口。CG 窗口表是主数据（位置永远可靠），
     /// AX 只用来补充标题/最小化状态——它对后台 App 经常返回 attributeUnsupported。
-    static func sample(screens: [ScreenArea]) -> [WindowSample] {
+    /// 不碰任何 AppKit UI 对象（NSWorkspace.runningApplications 只读元数据），可以在后台队列调用；
+    /// 但 `screens` 必须由调用方在主队列算好传进来。
+    static func sample(screens: [ScreenArea]) -> SampleOutput {
         let cg = sampleViaCG(screens: screens, only: nil)
         let ax = axTrusted ? sampleViaAX(screens: screens, only: nil, owners: Set(cg.map { $0.pid })) : []
         return merge(cg: cg, ax: ax)
     }
 
     /// 只采一个 App，用于窗口事件触发的即时检查。
-    static func sample(pid: Int32, screens: [ScreenArea]) -> [WindowSample] {
+    static func sample(pid: Int32, screens: [ScreenArea]) -> SampleOutput {
         let cg = sampleViaCG(screens: screens, only: pid)
         let ax = axTrusted ? sampleViaAX(screens: screens, only: pid, owners: [pid]) : []
         return merge(cg: cg, ax: ax)
@@ -29,7 +49,8 @@ enum WindowSampler {
 
     /// AX 是主数据（标题、最小化、真实 frame），CG 只用来补 onscreen 标志，
     /// 以及补上 AX 完全暴露不到的窗口（部分 App 的窗口不在 AX 树里）。
-    private static func merge(cg: [WindowSample], ax: [WindowSample]) -> [WindowSample] {
+    /// 不设 private：`--selftest` 在进程内直接断言它（App 目标自己的回归测试）。
+    static func merge(cg: [WindowSample], ax: [WindowSample]) -> SampleOutput {
         func distance(_ a: CGRect, _ b: CGRect) -> CGFloat {
             abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height)
         }
@@ -53,17 +74,37 @@ enum WindowSampler {
 
         // 锁屏时整张表都没有 onscreen 标志，这时不能按 onscreen 过滤，否则全丢。
         let anyOnscreen = cg.contains { $0.onscreen }
+        // 被过滤掉的 CG-only 屏外窗口：全部保留会带回 500×500 占位窗口的噪音，
+        // 但直接丢又会让「屏外 N」漏报，所以至少留下数量与摘要。
+        var dropped: [String] = []
+        var placeholders = 0
         for (i, window) in cg.enumerated() where !used.contains(i) {
-            guard !isPlaceholder(window) else { continue }
-            if window.onscreen || !anyOnscreen { out.append(window) }
+            let summary = "\(window.app)/\(window.title) \(Int(window.frame.width))x\(Int(window.frame.height))"
+                + "@\(Int(window.frame.minX)),\(Int(window.frame.minY))"
+            if isPlaceholder(window) {
+                placeholders += 1
+            } else if window.onscreen || !anyOnscreen {
+                out.append(window)
+            } else {
+                dropped.append(summary)
+            }
         }
 
         // 同一个窗口被 AX 和 CG 各报一次（App 多进程时 pid 不同，上面的匹配接不住）时去重。
+        // 只在 pid 不同时才合并：同 pid 同帧的两条是同 App 的两个真窗口（比如重复弹出的等宽对话框），都得留。
         func identity(_ window: WindowSample) -> String {
             "\(window.app)|\(Int(window.frame.minX)),\(Int(window.frame.minY)),\(Int(window.frame.width)),\(Int(window.frame.height))"
         }
-        let axIdentities = Set(out.filter { $0.source == "ax" }.map(identity))
-        return out.filter { $0.source == "ax" || !axIdentities.contains(identity($0)) }
+        var axByIdentity: [String: [WindowSample]] = [:]
+        for window in out where window.source == "ax" {
+            axByIdentity[identity(window), default: []].append(window)
+        }
+        let windows = out.filter { window in
+            guard window.source != "ax" else { return true }
+            let axMatches = axByIdentity[identity(window)] ?? []
+            return !axMatches.contains { $0.pid != window.pid }
+        }
+        return SampleOutput(windows: windows, droppedOffscreen: dropped, placeholderCount: placeholders)
     }
 
     /// 系统给隐藏窗口留的占位窗口：500x500、没有 onscreen 标志。
@@ -86,13 +127,14 @@ enum WindowSampler {
             guard owners.contains(app.processIdentifier) else { continue }
             if let only, app.processIdentifier != only { continue }
             let element = AXUIElementCreateApplication(app.processIdentifier)
-            // 无响应 App 会让 AX 调用挂住（锁屏/卡死时尤其明显），限 1 秒。
-            AXUIElementSetMessagingTimeout(element, 0.25)
+            // 无响应 App 会让 AX 调用挂住（锁屏/卡死时尤其明显），限 0.25s/次。
+            limitAXTimeout(element)
             var value: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value) == .success,
                   let windows = value as? [AXUIElement] else { continue }
 
             for window in windows {
+                limitAXTimeout(window)
                 guard string(window, kAXRoleAttribute) == "AXWindow" else { continue }
                 let subrole = string(window, kAXSubroleAttribute) ?? ""
                 guard SubroleFilter.isCandidate(subrole) else { continue }
@@ -181,13 +223,14 @@ enum WindowSampler {
     /// 写完后读回校验，位置对不上重试一次。
     static func setFrame(_ frame: CGRect, of sample: WindowSample) -> Bool {
         let element = AXUIElementCreateApplication(sample.pid)
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        limitAXTimeout(element)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXWindowsAttribute as CFString, &value) == .success,
               let windows = value as? [AXUIElement] else { return false }
 
         var best: (window: AXUIElement, distance: CGFloat)?
         for window in windows {
+            limitAXTimeout(window)
             guard string(window, kAXRoleAttribute) == "AXWindow" else { continue }
             guard let current = axFrame(of: window) else { continue }
             let dx = abs(current.minX - sample.frame.minX)
