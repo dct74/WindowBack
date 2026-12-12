@@ -35,6 +35,8 @@ cp "$BIN" "$APP/Contents/MacOS/WindowBack"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Resources/MenuBarIcon.png Resources/MenuBarIcon@2x.png "$APP/Contents/Resources/"
+# 本地化：.lproj 必须原样进 bundle，否则 NSLocalizedString 回退成 key
+cp -R Resources/en.lproj Resources/zh-Hans.lproj "$APP/Contents/Resources/"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # ad-hoc 签名：TCC（辅助功能）授权与 cdhash 绑定，重签名后需要在系统设置里重新勾选。

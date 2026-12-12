@@ -1,0 +1,21 @@
+/* WindowBack menu (English) */
+
+"Grant Accessibility…" = "Grant Accessibility…";
+"Sample Now" = "Sample Now";
+"Recover Windows" = "Recover Windows";
+"Auto-Recover" = "Auto-Recover";
+"Hide Menu Bar Icon" = "Hide Menu Bar Icon";
+"Launch at Login" = "Launch at Login";
+"Open Log" = "Open Log";
+"Quit" = "Quit";
+
+"No displays" = "No displays";
+"broken" = "broken";
+"off" = "off";
+"+%d ext" = "+%d ext";
+
+"Recovered %d windows" = "Recovered %d windows";
+"Sampling in progress, try again" = "Sampling in progress, try again";
+
+"Couldn't enable launch at login" = "Couldn't enable launch at login";
+"Put WindowBack.app in /Applications and try again, or add it manually in System Settings → General → Login Items.\n\n%@\n" = "Put WindowBack.app in /Applications and try again, or add it manually in System Settings → General → Login Items.\n\n%@\n";

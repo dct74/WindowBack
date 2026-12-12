@@ -1,0 +1,21 @@
+/* WindowBack 菜单（简体中文） */
+
+"Grant Accessibility…" = "授权辅助功能…";
+"Sample Now" = "立即采样";
+"Recover Windows" = "收回所有出界窗口";
+"Auto-Recover" = "自动归位";
+"Hide Menu Bar Icon" = "隐藏菜单栏图标";
+"Launch at Login" = "开机启动";
+"Open Log" = "打开日志";
+"Quit" = "退出";
+
+"No displays" = "无屏幕";
+"broken" = "硬伤";
+"off" = "出界";
+"+%d ext" = "+外%d";
+
+"Recovered %d windows" = "已收回 %d 个窗口";
+"Sampling in progress, try again" = "正在采样，稍后重试";
+
+"Couldn't enable launch at login" = "开机启动设置失败";
+"Put WindowBack.app in /Applications and try again, or add it manually in System Settings → General → Login Items.\n\n%@\n" = "请把 WindowBack.app 放进 /Applications 后再试，或到「系统设置 → 通用 → 登录项」手动添加。\n\n%@\n";

@@ -288,7 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // 手动动作撞上在飞的采样时，必须给用户一个反馈，不能"点了没反应"。
             if reason == "manual" || reason == "rescueAll(manual)" {
-                statusItem?.button?.toolTip = "正在采样，稍后重试"
+                statusItem?.button?.toolTip = L("Sampling in progress, try again")
             }
             return
         }
@@ -403,33 +403,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(status)
 
         if !WindowSampler.axTrusted {
-            menu.addItem(item("授权辅助功能…", #selector(requestTrust)))
+            menu.addItem(item(L("Grant Accessibility…"), #selector(requestTrust)))
         }
         menu.addItem(.separator())
 
-        menu.addItem(item("立即采样", #selector(sampleNow)))
-        let rescueItem = item("收回所有出界窗口", #selector(rescueNow))
+        menu.addItem(item(L("Sample Now"), #selector(sampleNow)))
+        let rescueItem = item(L("Recover Windows"), #selector(rescueNow))
         rescueItem.isEnabled = WindowSampler.axTrusted
         menu.addItem(rescueItem)
 
-        let auto = item("自动归位", #selector(toggleAutoFix))
+        let auto = item(L("Auto-Recover"), #selector(toggleAutoFix))
         auto.state = autoFix ? .on : .off
         menu.addItem(auto)
 
         // keyEquivalent 用系统列显示快捷键；真正生效靠全局热键，菜单里的只是提示。
-        let toggleIconItem = item("隐藏菜单栏图标", #selector(toggleIcon))
+        let toggleIconItem = item(L("Hide Menu Bar Icon"), #selector(toggleIcon))
         toggleIconItem.keyEquivalent = "w"
         toggleIconItem.keyEquivalentModifierMask = [.control, .option, .command]
         toggleIconItem.isEnabled = hotkeyAvailable
         menu.addItem(toggleIconItem)
         menu.addItem(.separator())
 
-        let login = item("开机启动", #selector(toggleLogin))
+        let login = item(L("Launch at Login"), #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
-        menu.addItem(item("打开日志", #selector(openLog)))
+        menu.addItem(item(L("Open Log"), #selector(openLog)))
         menu.addItem(.separator())
-        menu.addItem(item("退出", #selector(quit)))
+        menu.addItem(item(L("Quit"), #selector(quit)))
     }
 
     private func item(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -440,19 +440,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func statusText() -> String {
         let screens = DisplayQuery.screens()
-        guard !screens.isEmpty else { return "无屏幕" }
+        guard !screens.isEmpty else { return L("No displays") }
         // 计数必须和 rescue 用同一个判据（硬伤 = 几乎看不见或标题栏够不着），
         // 否则会出现"待收 0 但点一下却动了窗口"。重启后 lastSnapshot 为空时自然是 0；
         // 拿不到屏（过渡态）时也报 0：那时所有窗口都会被算成硬伤，但 rescue 根本不会动。
         // 两个数对应两种动作：硬伤是自动归位会处理的，出界是手动"收回所有出界窗口"会处理的。
         let pending = lastSnapshot.filter { Geometry.isHardBroken($0.frame, in: screens) }
         let outside = lastSnapshot.filter { Geometry.isPartiallyOff($0.frame, in: screens) }
+        // 尺寸本身是数字，两种语言等长；只在"多一块屏"时加后缀，避免状态行被撑宽。
+        func size(_ screen: ScreenArea) -> String { "\(Int(screen.frame.width))×\(Int(screen.frame.height))" }
         let builtin = screens.first { $0.isBuiltin }
-        let shown = screens.map { "外\(Int($0.frame.width))×\(Int($0.frame.height))" }
-        let display = builtin.map { "内\(Int($0.frame.width))×\(Int($0.frame.height))" } ?? shown.joined(separator: "+")
-        let extra = builtin == nil ? screens.count : max(0, screens.count - 1)
-        let suffix = extra > 0 ? " +外\(extra)" : ""
-        return "\(display)\(suffix) · 硬伤 \(pending.count) · 出界 \(outside.count)"
+        let display = builtin.map(size) ?? screens.map(size).joined(separator: "+")
+        let extra = screens.count - 1
+        let suffix = extra > 0 ? " " + String(format: L("+%d ext"), extra) : ""
+        return "\(display)\(suffix) · \(L("broken")) \(pending.count) · \(L("off")) \(outside.count)"
     }
 
     private func refreshMenuTitle() {
@@ -473,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func rescueNow() {
         rescueAll(automatic: false) { [weak self] count in
-            self?.statusItem.button?.toolTip = "已收回 \(count) 个窗口"
+            self?.statusItem.button?.toolTip = String(format: L("Recovered %d windows"), count)
         }
     }
 
@@ -500,8 +501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             Logger.shared.note("login item failed", ["error": error.localizedDescription])
             let alert = NSAlert()
-            alert.messageText = "开机启动设置失败"
-            alert.informativeText = "\(error.localizedDescription)\n\n请把 WindowBack.app 放进 /Applications 后再试，或到「系统设置 → 通用 → 登录项」手动添加。"
+            alert.messageText = L("Couldn't enable launch at login")
+            alert.informativeText = String(format: L("Put WindowBack.app in /Applications and try again, or add it manually in System Settings → General → Login Items.\n\n%@\n"), error.localizedDescription)
             alert.runModal()
         }
         refreshMenuTitle()
